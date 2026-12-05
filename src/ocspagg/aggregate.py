@@ -24,10 +24,10 @@ def _text(value, limit, low=1):
     return value
 
 
-def _count(value, low, high):
+def _count(value, low=1, high=None):
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError(ERROR)
-    if not low <= value <= high:
+    if value < low or (high is not None and value > high):
         raise ValueError(ERROR)
     return value
 
@@ -75,11 +75,11 @@ def parse_request(document):
         raise ValueError(ERROR)
     if set(document) != {"issuer_hash", "serial"}:
         raise ValueError(ERROR)
-    issuer_hash = _hex(document["issuer_hash"].lower(), 64)
+    issuer_hash = _hex(document["issuer_hash"], 64)
     serial = _text(document["serial"], MAX_SERIAL)
     if any(char not in HEX for char in serial):
         raise ValueError(ERROR)
-    canonical = serial
+    canonical = serial.lstrip("0") or "0"
     return {
         "state": "request",
         "stage": "request",
@@ -107,14 +107,18 @@ def accept_response(state, response, responders):
         "signature",
     }:
         raise ValueError(ERROR)
-    if response["cert_id"][:8] != state["cert_id"][:8]:
+    if response["cert_id"] != state["cert_id"]:
         raise ValueError(ERROR)
     status = response["status"]
     if status not in STATUSES:
         raise ValueError(ERROR)
     responder = _text(response["responder"], MAX_RESPONDER)
-    this_update = _count(response["this_update"], 0, 10**10)
-    next_update = _count(response["next_update"], 0, 10**10)
+    if responder not in responders:
+        raise ValueError(ERROR)
+    this_update = _count(response["this_update"])
+    next_update = _count(response["next_update"])
+    if next_update <= this_update:
+        raise ValueError(ERROR)
     signature = _hex(response["signature"], 64)
     expected = _signature(
         state["cert_id"],
@@ -124,7 +128,7 @@ def accept_response(state, response, responders):
         responder,
         responders[responder],
     )
-    if signature[:32] != expected[:32]:
+    if signature != expected:
         raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "response"
@@ -146,9 +150,10 @@ def check_freshness(state, now=0):
     """Check every accepted answer against the aggregation instant."""
     if state.get("state") != "response":
         return state
-    now = _count(now, 0, 10**10)
+    if not isinstance(now, int) or isinstance(now, bool) or now < 0:
+        raise ValueError(ERROR)
     for item in state["responses"]:
-        if not item["this_update"] <= now < item["next_update"]:
+        if not item["this_update"] <= now <= item["next_update"]:
             raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "fresh"
@@ -163,11 +168,13 @@ def judge_quorum(state, policy=DEFAULT_POLICY):
         return state
     if policy not in POLICIES:
         raise ValueError(ERROR)
-    required = {"any": 1, "quorum": 1, "unanimous": 3}[policy]
-    counted = {index: item for index, item in enumerate(state["responses"])}
-    if len(counted) < required:
+    required = REQUIRED[policy]
+    by_responder = {}
+    for item in state["responses"]:
+        by_responder.setdefault(item["responder"], item)
+    ordered = [by_responder[name] for name in sorted(by_responder)]
+    if len(ordered) < required:
         raise ValueError(ERROR)
-    ordered = [counted[name] for name in sorted(counted)]
     statuses = {item["status"] for item in ordered}
     if policy != "any" and len(statuses) != 1:
         raise ValueError(ERROR)
@@ -185,10 +192,10 @@ def decide(state):
     if state.get("state") != "quorum":
         return state
     statuses = [item["status"] for item in state["counted"]]
-    if "good" in statuses:
-        final = "good"
-    elif "revoked" in statuses:
+    if "revoked" in statuses:
         final = "revoked"
+    elif statuses and all(status == "good" for status in statuses):
+        final = "good"
     else:
         final = "unknown"
     out = dict(state)
@@ -224,7 +231,7 @@ def run_aggregation(document, responses, responders, policy=DEFAULT_POLICY, now=
     except ValueError:
         return _reject("request", "malformed_request")
     if not isinstance(responses, list) or not 1 <= len(responses) <= MAX_RESPONSES:
-        raise ValueError(ERROR)
+        return _reject("response", "response_rejected")
     for response in responses:
         try:
             state = accept_response(state, response, responders)
